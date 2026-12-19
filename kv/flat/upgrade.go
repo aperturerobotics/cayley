@@ -50,29 +50,56 @@ func KeyEscape(k kv.Key) Key {
 	return k2
 }
 
-// KeyUnescape converts flat Key into kv.Key.
+// KeyUnescape decodes a flat key into owned segments. An unescaped
+// separator ends a segment, including an empty one. A final separator
+// does not start another segment.
 func KeyUnescape(k Key) kv.Key {
-	var (
-		k2  kv.Key
-		cur Key
-	)
+	// Count only unescaped separators. A dangling escape remains invalid.
+	if len(k) == 0 {
+		return nil
+	}
+	size, parts, start := 0, 0, 0
 	for i := 0; i < len(k); i++ {
-		p := k[i]
-		if p == esc {
-			cur = append(cur, k[i+1])
+		switch k[i] {
+		case sep:
+			parts++
+			start = i + 1
+			continue
+		case esc:
 			i++
-			continue
-		} else if p == sep {
-			k2 = append(k2, cur)
-			cur = nil
-			continue
+			_ = k[i]
 		}
-		cur = append(cur, p)
+		size++
 	}
-	if cur != nil {
-		k2 = append(k2, cur)
+	if start < len(k) {
+		parts++
 	}
-	return k2
+
+	// Cap each segment at its end so an append cannot overwrite its neighbour.
+	// Empty segments keep the nil representation used by the original decoder.
+	out := make(kv.Key, parts)
+	buf := make([]byte, size)
+	part, pos := 0, 0
+	start = 0
+	for i := 0; i < len(k); i++ {
+		switch k[i] {
+		case sep:
+			if pos > start {
+				out[part] = buf[start:pos:pos]
+			}
+			part++
+			start = pos
+			continue
+		case esc:
+			i++
+		}
+		buf[pos] = k[i]
+		pos++
+	}
+	if pos > start {
+		out[part] = buf[start:pos:pos]
+	}
+	return out
 }
 
 func (hkv *hieKV) Close() error {
