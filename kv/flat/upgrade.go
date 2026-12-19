@@ -54,7 +54,7 @@ func KeyEscape(k kv.Key) Key {
 // separator ends a segment, including an empty one. A final separator
 // does not start another segment.
 func KeyUnescape(k Key) kv.Key {
-	// Count only unescaped separators. A dangling escape remains invalid.
+	// Count only unescaped separators. The copy pass reads every escaped byte.
 	if len(k) == 0 {
 		return nil
 	}
@@ -67,7 +67,6 @@ func KeyUnescape(k Key) kv.Key {
 			continue
 		case esc:
 			i++
-			_ = k[i]
 		}
 		size++
 	}
