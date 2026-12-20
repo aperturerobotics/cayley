@@ -34,6 +34,18 @@ func (qs *QuadStore) CollectFilteredQuadsBatch(ctx context.Context, filters []qu
 		return nil, err
 	}
 
+	// Append each filter's quads to its result until its limit fills.
+	sink := quadSink{
+		wants: func(filterIdx int) bool {
+			return limitPerFilter == 0 || uint32(len(results[filterIdx])) < limitPerFilter
+		},
+		put: func(filterIdx int, q quad.Quad) (bool, error) {
+			results[filterIdx] = append(results[filterIdx], q)
+			return false, nil
+		},
+	}
+
+	// Scan the unindexed filters alone, and group the rest by index prefix.
 	groupsByKey := make(map[string]int)
 	var groups []quadFilterScanGroup
 	for i := range resolved {
@@ -41,14 +53,8 @@ func (qs *QuadStore) CollectFilteredQuadsBatch(ctx context.Context, filters []qu
 		if !filter.valid {
 			continue
 		}
-		if len(filter.vals) == 0 {
-			if err := qs.collectAllQuadsForBatchFilter(ctx, tx, *filter, &results[i], limitPerFilter); err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if filter.index == nil {
-			if err := qs.collectAllQuadsForBatchFilter(ctx, tx, *filter, &results[i], limitPerFilter); err != nil {
+		if len(filter.vals) == 0 || filter.index == nil {
+			if err := qs.scanUnindexedQuadFilter(ctx, tx, *filter, i, sink); err != nil {
 				return nil, err
 			}
 			continue
@@ -66,12 +72,25 @@ func (qs *QuadStore) CollectFilteredQuadsBatch(ctx context.Context, filters []qu
 		groups[groupIdx].filterIndexes = append(groups[groupIdx].filterIndexes, i)
 	}
 
+	// Scan each shared prefix once for all of its filters.
 	for _, group := range groups {
-		if err := qs.collectQuadFilterScanGroup(ctx, tx, resolved, results, group, limitPerFilter); err != nil {
+		if err := qs.scanQuadFilterGroup(ctx, tx, resolved, group, sink); err != nil {
 			return nil, err
 		}
 	}
 	return results, nil
+}
+
+// quadSink takes the quads a filter scan matches, one filter at a time. A
+// collection appends them up to a limit; an iteration hands them to its
+// caller as each batch of nextBatch primitives resolves.
+type quadSink struct {
+	// wants reports whether filter filterIdx still takes quads. A scan skips
+	// a filter that does not, and ends once none of its filters do.
+	wants func(filterIdx int) bool
+	// put hands filter filterIdx one quad and reports whether the scan
+	// stops at once.
+	put func(filterIdx int, q quad.Quad) (bool, error)
 }
 
 type resolvedQuadBatchFilter struct {
@@ -183,30 +202,38 @@ func (qs *QuadStore) resolveQuadValuesForBatch(ctx context.Context, tx kv.Tx, re
 	return qs.resolveQuadValues(ctx, tx, vals)
 }
 
-// collectQuadFilterScanGroup collects the quads of the filters that share one
-// index prefix. Each index entry under the prefix posts the IDs of one key,
-// usually a single quad, so the scan gathers IDs across entries and fetches
-// their primitives and values nextBatch at a time.
-func (qs *QuadStore) collectQuadFilterScanGroup(
+// scanQuadFilterGroup hands sink the quads of the filters that share one index
+// prefix. Each index entry under the prefix posts the IDs of one key, usually
+// a single quad, so the scan gathers IDs across entries and fetches their
+// primitives and values nextBatch at a time. It holds at most one batch of
+// quads, and calls sink while the prefix scan stays open on tx.
+func (qs *QuadStore) scanQuadFilterGroup(
 	ctx context.Context,
 	tx kv.Tx,
 	filters []resolvedQuadBatchFilter,
-	results [][]quad.Quad,
 	group quadFilterScanGroup,
-	limit uint32,
+	sink quadSink,
 ) error {
+	// Count the filters that take quads, so the scan ends once none do.
+	remaining := 0
+	for _, filterIdx := range group.filterIndexes {
+		if sink.wants(filterIdx) {
+			remaining++
+		}
+	}
+	if remaining == 0 {
+		return nil
+	}
+
+	// Scan the entries under the shared prefix.
 	it := tx.Scan(ctx, options.WithPrefixKV(group.index.Key(group.vals)))
 	defer it.Close()
 
-	filled := make([]bool, len(filters))
-	remaining := 0
-	if limit != 0 {
-		remaining = len(group.filterIndexes)
-	}
-
-	// flush matches the gathered IDs against the filters and appends their
-	// quads. It reports whether every filter reached the limit.
+	// flush matches the gathered IDs against the filters and hands sink
+	// their quads. It reports whether the scan ends.
 	flush := func(ids []uint64) (bool, error) {
+		// Read the batch's primitives and keep the live ones a filter
+		// still taking quads matches.
 		prims, err := qs.getPrimitivesFromLog(ctx, tx, ids)
 		if err != nil {
 			return false, err
@@ -218,7 +245,7 @@ func (qs *QuadStore) collectQuadFilterScanGroup(
 			}
 			match := quadBatchPrimitiveMatch{prim: prim}
 			for _, filterIdx := range group.filterIndexes {
-				if filled[filterIdx] || !primitiveMatchesQuadFilter(prim, filters[filterIdx]) {
+				if !sink.wants(filterIdx) || !primitiveMatchesQuadFilter(prim, filters[filterIdx]) {
 					continue
 				}
 				match.filterIndexes = append(match.filterIndexes, filterIdx)
@@ -227,23 +254,26 @@ func (qs *QuadStore) collectQuadFilterScanGroup(
 				matches = append(matches, match)
 			}
 		}
+
+		// Resolve their values and hand each quad to the filters it matched.
 		quads, err := qs.quadBatchPrimitiveMatchesToQuads(ctx, tx, matches)
 		if err != nil {
 			return false, err
 		}
 		for matchIdx, match := range matches {
-			q := quads[matchIdx]
 			for _, filterIdx := range match.filterIndexes {
-				if filled[filterIdx] {
+				if !sink.wants(filterIdx) {
 					continue
 				}
-				results[filterIdx] = append(results[filterIdx], q)
-				if limit != 0 && uint32(len(results[filterIdx])) >= limit {
-					filled[filterIdx] = true
+				stop, err := sink.put(filterIdx, quads[matchIdx])
+				if err != nil || stop {
+					return true, err
+				}
+				if !sink.wants(filterIdx) {
 					remaining--
 				}
 			}
-			if limit != 0 && remaining == 0 {
+			if remaining == 0 {
 				return true, nil
 			}
 		}
@@ -280,18 +310,22 @@ func (qs *QuadStore) collectQuadFilterScanGroup(
 	return nil
 }
 
-// collectAllQuadsForBatchFilter collects the quads of a filter no index
-// prefix serves, in primitive ID order. A filter with a value in a direction
-// some index holds reads the IDs from that index's postings; any other filter
-// walks every ID in the log.
-func (qs *QuadStore) collectAllQuadsForBatchFilter(ctx context.Context, tx kv.Tx, filter resolvedQuadBatchFilter, results *[]quad.Quad, limit uint32) error {
+// scanUnindexedQuadFilter hands sink, as filter filterIdx, the quads of a
+// filter no index prefix serves, in primitive ID order. A filter with a value
+// in a direction some index holds reads the IDs from that index's postings;
+// any other filter walks every ID in the log. Beside the posted IDs it holds
+// at most one batch of quads.
+func (qs *QuadStore) scanUnindexedQuadFilter(ctx context.Context, tx kv.Tx, filter resolvedQuadBatchFilter, filterIdx int, sink quadSink) error {
 	// Find the candidate IDs.
+	if !sink.wants(filterIdx) {
+		return nil
+	}
 	next, err := qs.unindexedFilterIDs(ctx, tx, filter)
 	if err != nil {
 		return err
 	}
 
-	// Match their primitives in batches until the limit fills.
+	// Match their primitives in batches until the sink takes no more.
 	for {
 		ids := next()
 		if len(ids) == 0 {
@@ -313,9 +347,9 @@ func (qs *QuadStore) collectAllQuadsForBatchFilter(ctx context.Context, tx kv.Tx
 			return err
 		}
 		for _, q := range quads {
-			*results = append(*results, q)
-			if limit != 0 && uint32(len(*results)) >= limit {
-				return nil
+			stop, err := sink.put(filterIdx, q)
+			if err != nil || stop || !sink.wants(filterIdx) {
+				return err
 			}
 		}
 	}
